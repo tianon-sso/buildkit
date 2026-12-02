@@ -54,6 +54,10 @@ type SolveOpt struct {
 	SourcePolicy          *spb.Policy
 	SourcePolicyProvider  session.Attachable
 	Ref                   string
+	// IntermediateImageOutput, when set, receives a Docker-format image tar
+	// stream for each intermediate build step. It is called once per step and
+	// must be set in conjunction with FrontendAttrs["intermediate-images"]="true".
+	IntermediateImageOutput filesync.FileOutputFunc
 }
 
 type ExportEntry struct {
@@ -204,6 +208,15 @@ func (c *Client) solve(ctx context.Context, def *llb.Definition, runGateway runG
 					storesToUpdate = append(storesToUpdate, ex.OutputDir)
 				}
 
+				// When intermediate-images is enabled with OCI directory output,
+				// wrap the store so Update() calls carrying a step descriptor
+				// label incrementally update index.json during the build.
+				if ex.Type == ExporterOCI && ex.OutputDir != "" {
+					if v := opt.FrontendAttrs["intermediate-images"]; v != "" && v != "false" {
+						store = &indexUpdatingStore{Store: store, storePath: ex.OutputDir}
+					}
+				}
+
 				// TODO: this should be dependent on the exporter id (to allow multiple oci exporters)
 				storeName := "export"
 				if _, ok := contentStores[storeName]; ok {
@@ -215,6 +228,10 @@ func (c *Client) solve(ctx context.Context, def *llb.Definition, runGateway runG
 
 		if len(contentStores) > 0 {
 			s.Allow(sessioncontent.NewAttachable(contentStores))
+		}
+
+		if opt.IntermediateImageOutput != nil {
+			syncTargets = append(syncTargets, filesync.WithFSSync(ExporterIntermediateImagesID, opt.IntermediateImageOutput))
 		}
 
 		if len(syncTargets) > 0 {
@@ -236,6 +253,27 @@ func (c *Client) solve(ctx context.Context, def *llb.Definition, runGateway runG
 
 	frontendAttrs := maps.Clone(opt.FrontendAttrs)
 	maps.Copy(frontendAttrs, cacheOpt.frontendAttrs)
+	// When the caller has registered a per-step Docker tar output handler,
+	// signal the server to enable Docker streaming by setting the
+	// intermediate-images attribute value to "docker-stream". This is only done when
+	// no OCI direct output is configured: OCI tars cannot be extended mid-build
+	// (batch export is used instead), and OCI directories use the content-store
+	// per-step push path (server derives this from the exporter configuration).
+	// The only OCI-type export that still uses the Docker path is the
+	// Docker-via-OCI-importer case, which leaves Output, OutputDir, and
+	// OutputStore all nil.
+	if opt.IntermediateImageOutput != nil {
+		hasOCIDirectOutput := false
+		for _, ex := range opt.Exports {
+			if ex.Type == ExporterOCI && (ex.Output != nil || ex.OutputDir != "" || ex.OutputStore != nil) {
+				hasOCIDirectOutput = true
+				break
+			}
+		}
+		if !hasOCIDirectOutput {
+			frontendAttrs["intermediate-images"] = "docker-stream"
+		}
+	}
 
 	const statusInactivityTimeout = 5 * time.Second
 	statusActivity := make(chan struct{}, 1)
@@ -417,6 +455,35 @@ func (c *Client) solve(ctx context.Context, def *llb.Definition, runGateway runG
 			idx := ociindex.NewStoreIndex(storePath)
 			if err := idx.Put(manifestDesc, names...); err != nil {
 				return nil, err
+			}
+		}
+	}
+	// In OCI dir + intermediate-images mode, each step's descriptor was already
+	// written to index.json per-step via indexUpdatingStore. Skip the batch
+	// response key to avoid duplicates (ociindex.Put does not deduplicate
+	// unnamed descriptors).
+	ociPushUsed := false
+	if v := opt.FrontendAttrs["intermediate-images"]; v != "" && v != "false" {
+		for _, ex := range opt.Exports {
+			if ex.Type == ExporterOCI && ex.OutputDir != "" {
+				ociPushUsed = true
+				break
+			}
+		}
+	}
+	if !ociPushUsed {
+		if dt := res.ExporterResponse[exptypes.ExporterIntermediateImageDescriptorsKey]; dt != "" {
+			var descs []ocispecs.Descriptor
+			if err := json.Unmarshal([]byte(dt), &descs); err != nil {
+				return nil, err
+			}
+			for _, storePath := range storesToUpdate {
+				idx := ociindex.NewStoreIndex(storePath)
+				for _, iDesc := range descs {
+					if err := idx.Put(iDesc); err != nil {
+						return nil, err
+					}
+				}
 			}
 		}
 	}

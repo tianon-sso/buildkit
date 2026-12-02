@@ -217,6 +217,10 @@ func (s *Solver) Solve(ctx context.Context, id string, sessionID string, req fro
 		j.SetValue(keySourcePolicySession, policySession)
 	}
 
+	if release := s.setupIntermediateImages(ctx, req.FrontendOpt, exp, sessionID, j); release != nil {
+		releasers = append(releasers, release)
+	}
+
 	j.SessionID = sessionID
 
 	br := s.bridge(j)
@@ -395,6 +399,10 @@ func (s *Solver) Solve(ctx context.Context, id string, sessionID string, req fro
 		if strings.HasPrefix(k, "cache.") {
 			exporterResponse[k] = v
 		}
+	}
+
+	if err := addIntermediateDescriptors(ctx, j, exporterResponse); err != nil {
+		return nil, err
 	}
 
 	return &client.SolveResponse{
